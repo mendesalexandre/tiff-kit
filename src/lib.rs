@@ -143,6 +143,13 @@ pub fn convert(
         d.next_image()?;
     }
 
+    let esperado = info(path)?.len();
+    if saidas.len() != esperado {
+        return Err(Error::Unsupported(format!(
+            "convertidas {} páginas, mas o TIFF declara {esperado}",
+            saidas.len()
+        )));
+    }
     Ok(Summary {
         file: path.to_path_buf(),
         pages: saidas.len(),

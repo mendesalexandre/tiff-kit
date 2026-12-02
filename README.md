@@ -44,7 +44,9 @@ Como biblioteca: `tiff_kit::info(path)` e `tiff_kit::convert(path, saida, prefix
 - **JPEG antigo (compressão 6):** o JPEG embutido vai para o PDF **sem recodificar** (`DCTDecode`), então não há perda adicional.
 - **1 bit, cinza 8 bits, RGB 8 bits:** dados brutos com Flate, sem perda. 1 bit continua 1 bit (PDF pequeno).
 - O tamanho da página sai da resolução do TIFF (tags 282/283/296); sem ela usa `--dpi` (padrão 300).
-- O PDF é escrito em streaming, página a página. Não gera camada de texto (OCR) nem PDF/A.
+- O PDF é escrito em streaming, página a página, em `arquivo.pdf.parcial`, e só recebe o nome final se **todas** as páginas forem convertidas e a contagem bater com a do TIFF. Em erro, nada fica com o nome final.
+- `info` só lê os cabeçalhos; a garantia de "nenhuma página perdida" vem da própria conversão (erro e código de saída ≠ 0).
+- Não gera camada de texto (OCR) nem PDF/A.
 - Diferente do `png`, o PDF mantém cor quando a página é colorida.
 
 ## Desenvolvimento

@@ -165,7 +165,37 @@ fn pagina<R: std::io::Read + Seek>(
 }
 
 /// Converte o TIFF em um PDF com uma página por página do TIFF.
+///
+/// O PDF é escrito em `{saida}.parcial` e só recebe o nome final se **todas** as páginas
+/// forem convertidas; em qualquer erro o arquivo parcial é apagado e nada fica com o nome final.
 pub fn convert(path: &Path, saida: &Path, dpi_padrao: f64) -> Result<PdfSummary> {
+    let mut parcial = saida.as_os_str().to_owned();
+    parcial.push(".parcial");
+    let parcial = PathBuf::from(parcial);
+    let esperado = crate::info(path)?.len();
+    let r = converter(path, &parcial, dpi_padrao).and_then(|n| {
+        if n != esperado {
+            return Err(Error::Unsupported(format!(
+                "convertidas {n} páginas, mas o TIFF declara {esperado}"
+            )));
+        }
+        std::fs::rename(&parcial, saida)?;
+        Ok(n)
+    });
+    match r {
+        Ok(pages) => Ok(PdfSummary {
+            file: path.to_path_buf(),
+            pages,
+            output: saida.to_path_buf(),
+        }),
+        Err(e) => {
+            let _ = std::fs::remove_file(&parcial);
+            Err(e)
+        }
+    }
+}
+
+fn converter(path: &Path, saida: &Path, dpi_padrao: f64) -> Result<usize> {
     if let Some(pai) = saida.parent() {
         std::fs::create_dir_all(pai)?;
     }
@@ -232,9 +262,5 @@ pub fn convert(path: &Path, saida: &Path, dpi_padrao: f64) -> Result<PdfSummary>
     ));
     e.raw(tabela.as_bytes())?;
     e.w.flush()?;
-    Ok(PdfSummary {
-        file: path.to_path_buf(),
-        pages: paginas.len(),
-        output: saida.to_path_buf(),
-    })
+    Ok(paginas.len())
 }
