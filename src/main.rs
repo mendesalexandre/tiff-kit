@@ -9,7 +9,7 @@ use tiff_kit::Compression;
 #[command(
     name = "tiffkit",
     version,
-    about = "Converte TIFF multipágina em PNG usando pouca memória"
+    about = "Convert multi-page TIFF to PNG or PDF/A with low memory use"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -17,7 +17,7 @@ struct Cli {
 }
 
 #[derive(Clone, ValueEnum)]
-enum Nivel {
+enum Level {
     Fast,
     Default,
     Best,
@@ -25,81 +25,112 @@ enum Nivel {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Mostra páginas, dimensões, compressão e modo de cor (sem decodificar)
+    /// Show pages, dimensions, compression and color mode (no decoding)
     Info {
-        arquivo: PathBuf,
+        file: PathBuf,
         #[arg(long)]
         json: bool,
     },
-    /// Converte cada página em PNG cinza de 8 bits
+    /// Convert each page to an 8-bit grayscale PNG
     Png {
         #[arg(required = true)]
-        arquivos: Vec<PathBuf>,
-        /// Pasta de saída (criada se não existir)
+        files: Vec<PathBuf>,
+        /// Output directory (created if missing)
         #[arg(short, long)]
-        saida: PathBuf,
-        /// Quantos arquivos em paralelo
+        output: PathBuf,
+        /// How many files to process in parallel
         #[arg(short, long, default_value_t = 1)]
         jobs: usize,
         #[arg(long, value_enum, default_value = "fast")]
-        compressao: Nivel,
-        /// Imprime o resultado em JSON (uma linha por arquivo)
+        compression: Level,
+        /// Print the result as JSON (one line per file)
         #[arg(long)]
         json: bool,
     },
-    /// Converte cada TIFF em um PDF (uma página por página do TIFF)
+    /// Convert each TIFF to a PDF (one PDF page per TIFF page); PDF/A-3b on PDF 1.7 by default
     Pdf {
         #[arg(required = true)]
-        arquivos: Vec<PathBuf>,
-        /// Pasta de saída (criada se não existir); o PDF leva o nome do TIFF
+        files: Vec<PathBuf>,
+        /// Output directory (created if missing); the PDF takes the TIFF's base name
         #[arg(short, long)]
-        saida: PathBuf,
+        output: PathBuf,
         #[arg(short, long, default_value_t = 1)]
         jobs: usize,
-        /// Resolução assumida quando o TIFF não informa (define o tamanho da página)
+        /// Resolution assumed when the TIFF has none (sets the page size)
         #[arg(long, default_value_t = 300.0)]
         dpi: f64,
-        /// Parte do PDF/A (2 ou 3, conformance B, sobre PDF 1.7)
+        /// PDF/A part (2 or 3, conformance B, on top of PDF 1.7)
         #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(2..=3))]
-        pdfa: u8,
-        /// Gera PDF 1.7 comum, sem marcações PDF/A
+        pdfa_mode: u8,
+        /// Plain PDF 1.7, without PDF/A markers
         #[arg(long)]
-        sem_pdfa: bool,
+        no_pdfa: bool,
         #[arg(long)]
         json: bool,
     },
 }
 
-/// Recusa entradas que gerariam o mesmo nome de saída (ex.: `a.tif` e `a.TIF`), que se sobrescreveriam.
-fn nomes_repetidos(arquivos: &[PathBuf]) -> Option<String> {
-    let mut vistos = std::collections::HashMap::new();
-    for a in arquivos {
-        let nome = a
+/// Rejects inputs that would produce the same output name (e.g. `a.tif` and `a.TIF`), which would overwrite each other.
+fn duplicate_names(files: &[PathBuf]) -> Option<String> {
+    let mut seen = std::collections::HashMap::new();
+    for f in files {
+        let name = f
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        if let Some(outro) = vistos.insert(nome.clone(), a) {
+        if let Some(other) = seen.insert(name.clone(), f) {
             return Some(format!(
-                "{} e {} gerariam a mesma saída \"{nome}\"; converta separadamente ou renomeie",
-                outro.display(),
-                a.display()
+                "{} and {} would produce the same output \"{name}\"; convert them separately or rename one",
+                other.display(),
+                f.display()
             ));
         }
     }
     None
 }
 
+fn set_jobs(jobs: usize) {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs.max(1))
+        .build_global()
+        .ok();
+}
+
+/// Prints per-file results and returns the exit code (1 if any file failed).
+fn report<T: serde::Serialize>(
+    results: Vec<(&PathBuf, tiff_kit::Result<T>)>,
+    json: bool,
+    describe: impl Fn(&PathBuf, &T) -> String,
+) -> ExitCode {
+    let mut failures = 0;
+    for (f, r) in results {
+        match r {
+            Ok(s) if json => println!("{}", serde_json::to_string(&s).unwrap()),
+            Ok(s) => println!("{}", describe(f, &s)),
+            Err(e) => {
+                failures += 1;
+                eprintln!("{}: error: {e}", f.display());
+            }
+        }
+    }
+    if failures > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Cmd::Pdf { arquivos, .. } | Cmd::Png { arquivos, .. } = &cli.cmd
-        && let Some(msg) = nomes_repetidos(arquivos)
+    if let Cmd::Pdf { files, .. } | Cmd::Png { files, .. } = &cli.cmd
+        && let Some(msg) = duplicate_names(files)
     {
-        eprintln!("erro: {msg}");
+        eprintln!("error: {msg}");
         return ExitCode::from(2);
     }
     match cli.cmd {
-        Cmd::Info { arquivo, json } => match tiff_kit::info(&arquivo) {
+        Cmd::Info { file, json } => match tiff_kit::info(&file) {
             Ok(p) if json => {
                 println!("{}", serde_json::to_string(&p).unwrap());
                 ExitCode::SUCCESS
@@ -118,99 +149,67 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("erro: {e}");
+                eprintln!("error: {e}");
                 ExitCode::from(2)
             }
         },
-        Cmd::Pdf {
-            arquivos,
-            saida,
+        Cmd::Png {
+            files,
+            output,
             jobs,
-            dpi,
-            pdfa,
-            sem_pdfa,
+            compression,
             json,
         } => {
-            let opcoes = tiff_kit::pdf::Opcoes {
-                dpi_padrao: dpi,
-                pdfa: if sem_pdfa { None } else { Some(pdfa) },
+            let level = match compression {
+                Level::Fast => Compression::Fast,
+                Level::Default => Compression::Default,
+                Level::Best => Compression::Best,
             };
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(jobs.max(1))
-                .build_global()
-                .ok();
-            let resultados: Vec<_> = arquivos
+            set_jobs(jobs);
+            let results: Vec<_> = files
                 .par_iter()
-                .map(|a| {
-                    let nome = a
+                .map(|f| (f, tiff_kit::convert(f, &output, None, level)))
+                .collect();
+            report(results, json, |f, s| {
+                format!("{}: {} pages", f.display(), s.pages)
+            })
+        }
+        Cmd::Pdf {
+            files,
+            output,
+            jobs,
+            dpi,
+            pdfa_mode,
+            no_pdfa,
+            json,
+        } => {
+            let options = tiff_kit::pdf::Options {
+                default_dpi: dpi,
+                pdfa: if no_pdfa { None } else { Some(pdfa_mode) },
+            };
+            set_jobs(jobs);
+            let results: Vec<_> = files
+                .par_iter()
+                .map(|f| {
+                    let name = f
                         .file_stem()
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned();
                     (
-                        a,
-                        tiff_kit::pdf::convert(a, &saida.join(format!("{nome}.pdf")), &opcoes),
+                        f,
+                        tiff_kit::pdf::convert(f, &output.join(format!("{name}.pdf")), &options),
                     )
                 })
                 .collect();
-            let mut falhas = 0;
-            for (a, r) in resultados {
-                match r {
-                    Ok(s) if json => println!("{}", serde_json::to_string(&s).unwrap()),
-                    Ok(s) => println!(
-                        "{}: {} páginas -> {}",
-                        a.display(),
-                        s.pages,
-                        s.output.display()
-                    ),
-                    Err(e) => {
-                        falhas += 1;
-                        eprintln!("{}: erro: {e}", a.display());
-                    }
-                }
-            }
-            if falhas > 0 {
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
-            }
-        }
-        Cmd::Png {
-            arquivos,
-            saida,
-            jobs,
-            compressao,
-            json,
-        } => {
-            let nivel = match compressao {
-                Nivel::Fast => Compression::Fast,
-                Nivel::Default => Compression::Default,
-                Nivel::Best => Compression::Best,
-            };
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(jobs.max(1))
-                .build_global()
-                .ok();
-            let resultados: Vec<_> = arquivos
-                .par_iter()
-                .map(|a| (a, tiff_kit::convert(a, &saida, None, nivel)))
-                .collect();
-            let mut falhas = 0;
-            for (a, r) in resultados {
-                match r {
-                    Ok(s) if json => println!("{}", serde_json::to_string(&s).unwrap()),
-                    Ok(s) => println!("{}: {} páginas", a.display(), s.pages),
-                    Err(e) => {
-                        falhas += 1;
-                        eprintln!("{}: erro: {e}", a.display());
-                    }
-                }
-            }
-            if falhas > 0 {
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
-            }
+            report(results, json, |f, s| {
+                format!(
+                    "{}: {} pages -> {}",
+                    f.display(),
+                    s.pages,
+                    s.output.display()
+                )
+            })
         }
     }
 }

@@ -1,8 +1,8 @@
 [package]
 name = "tiff-kit"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
-description = "Conversor de TIFF multipágina para PNG em streaming, com baixo uso de memória (Group4, Deflate, LZW, JPEG e JPEG antigo)."
+description = "Convert multi-page TIFF to PNG or PDF/A in streaming mode with low memory use (Group 4, Deflate, JPEG and old-style JPEG)."
 license = "MIT"
 readme = "README.md"
 keywords = ["tiff", "png", "scanner", "ocr"]

@@ -1,8 +1,8 @@
-//! TIFF multipágina → PDF, página a página, escrevendo o arquivo em streaming.
+//! Multi-page TIFF to PDF (PDF/A by default), one page at a time, writing the file as a stream.
 //!
-//! - JPEG antigo (compressão 6): o JPEG embutido vai para o PDF **sem recodificar** (`DCTDecode`).
-//! - 1 bit, cinza 8 bits e RGB 8 bits: dados brutos comprimidos com Flate, sem perda.
-//! - O tamanho físico da página vem da resolução do TIFF (tags 282/283/296); sem ela, usa `dpi_padrao`.
+//! - Old-style JPEG (compression 6): the embedded JPEG goes into the PDF **without re-encoding** (`DCTDecode`).
+//! - 1-bit, 8-bit gray and 8-bit RGB: raw samples compressed with Flate, lossless.
+//! - The physical page size comes from the TIFF resolution (tags 282/283/296); without it, `default_dpi` is used.
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Seek, Write};
@@ -14,7 +14,7 @@ use tiff::ColorType;
 use tiff::decoder::{Decoder, DecodingResult};
 use tiff::tags::Tag;
 
-use crate::{Error, Result, compression_of, jpeg_antigo_bytes};
+use crate::{Error, Result, compression_of, old_jpeg_bytes};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PdfSummary {
@@ -23,55 +23,55 @@ pub struct PdfSummary {
     pub output: PathBuf,
 }
 
-struct Imagem {
+struct Image {
     w: u32,
     h: u32,
     dpi: f64,
-    espaco: &'static str, // DeviceGray | DeviceRGB
+    colorspace: &'static str, // DeviceGray | DeviceRGB
     bits: u8,
-    filtro: &'static str, // FlateDecode | DCTDecode
-    dados: Vec<u8>,
+    filter: &'static str, // FlateDecode | DCTDecode
+    data: Vec<u8>,
 }
 
-struct Escritor<W: Write> {
+struct Writer<W: Write> {
     w: W,
     pos: u64,
-    offsets: Vec<u64>, // offsets[i] = posição do objeto i+1
+    offsets: Vec<u64>, // offsets[i] = position of object i+1
 }
 
-impl<W: Write> Escritor<W> {
+impl<W: Write> Writer<W> {
     fn raw(&mut self, b: &[u8]) -> Result<()> {
         self.w.write_all(b)?;
         self.pos += b.len() as u64;
         Ok(())
     }
-    fn objeto(&mut self, id: usize, corpo: &[u8]) -> Result<()> {
+    fn object(&mut self, id: usize, body: &[u8]) -> Result<()> {
         while self.offsets.len() < id {
             self.offsets.push(0);
         }
         self.offsets[id - 1] = self.pos;
         self.raw(format!("{id} 0 obj\n").as_bytes())?;
-        self.raw(corpo)?;
+        self.raw(body)?;
         self.raw(b"\nendobj\n")
     }
-    fn stream(&mut self, id: usize, dict: &str, dados: &[u8]) -> Result<()> {
+    fn stream(&mut self, id: usize, dict: &str, data: &[u8]) -> Result<()> {
         while self.offsets.len() < id {
             self.offsets.push(0);
         }
         self.offsets[id - 1] = self.pos;
-        self.raw(format!("{id} 0 obj\n<< {dict} /Length {} >>\nstream\n", dados.len()).as_bytes())?;
-        self.raw(dados)?;
+        self.raw(format!("{id} 0 obj\n<< {dict} /Length {} >>\nstream\n", data.len()).as_bytes())?;
+        self.raw(data)?;
         self.raw(b"\nendstream\nendobj\n")
     }
 }
 
-fn flate(dados: &[u8]) -> Result<Vec<u8>> {
+fn flate(data: &[u8]) -> Result<Vec<u8>> {
     let mut e = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    e.write_all(dados)?;
+    e.write_all(data)?;
     Ok(e.finish()?)
 }
 
-/// Lê largura, altura e nº de componentes do primeiro marcador SOF.
+/// Reads width, height and component count from the first SOF marker.
 fn sof(jpeg: &[u8]) -> Option<(u32, u32, u8)> {
     let mut i = 2;
     while i + 4 <= jpeg.len() {
@@ -96,103 +96,103 @@ fn sof(jpeg: &[u8]) -> Option<(u32, u32, u8)> {
     None
 }
 
-fn resolucao<R: std::io::Read + Seek>(d: &mut Decoder<R>, padrao: f64) -> f64 {
+fn resolution<R: std::io::Read + Seek>(d: &mut Decoder<R>, fallback: f64) -> f64 {
     use tiff::decoder::ifd::Value;
-    let valor = |d: &mut Decoder<R>, t: Tag| match d.find_tag(t) {
+    let value = |d: &mut Decoder<R>, t: Tag| match d.find_tag(t) {
         Ok(Some(Value::Rational(n, den))) if den != 0 && n != 0 => Some(n as f64 / den as f64),
         _ => None,
     };
-    let Some(r) = valor(d, Tag::XResolution).or_else(|| valor(d, Tag::YResolution)) else {
-        return padrao;
+    let Some(r) = value(d, Tag::XResolution).or_else(|| value(d, Tag::YResolution)) else {
+        return fallback;
     };
-    let unidade = d
+    let unit = d
         .find_tag_unsigned::<u16>(Tag::ResolutionUnit)
         .ok()
         .flatten()
         .unwrap_or(2);
-    let dpi = if unidade == 3 { r * 2.54 } else { r };
+    let dpi = if unit == 3 { r * 2.54 } else { r };
     if (30.0..=4800.0).contains(&dpi) {
         dpi
     } else {
-        padrao
+        fallback
     }
 }
 
-fn pagina<R: std::io::Read + Seek>(
+fn read_page<R: std::io::Read + Seek>(
     d: &mut Decoder<R>,
-    bruto: &mut File,
-    padrao: f64,
-) -> Result<Imagem> {
-    let dpi = resolucao(d, padrao);
+    raw_file: &mut File,
+    fallback: f64,
+) -> Result<Image> {
+    let dpi = resolution(d, fallback);
     if compression_of(d) == Some(6) {
-        let jpeg = jpeg_antigo_bytes(d, bruto)?;
-        let (w, h, n) = sof(&jpeg).ok_or_else(|| Error::Jpeg("JPEG sem marcador SOF".into()))?;
-        let espaco = match n {
+        let jpeg = old_jpeg_bytes(d, raw_file)?;
+        let (w, h, n) = sof(&jpeg).ok_or_else(|| Error::Jpeg("JPEG without SOF marker".into()))?;
+        let colorspace = match n {
             1 => "DeviceGray",
             3 => "DeviceRGB",
-            outro => return Err(Error::Unsupported(format!("JPEG com {outro} componentes"))),
+            other => return Err(Error::Unsupported(format!("JPEG with {other} components"))),
         };
-        return Ok(Imagem {
+        return Ok(Image {
             w,
             h,
             dpi,
-            espaco,
+            colorspace,
             bits: 8,
-            filtro: "DCTDecode",
-            dados: jpeg,
+            filter: "DCTDecode",
+            data: jpeg,
         });
     }
     let (w, h) = d.dimensions()?;
-    let cor = d.colortype()?;
+    let color = d.colortype()?;
     let DecodingResult::U8(bytes) = d.read_image()? else {
-        return Err(Error::Unsupported("amostras diferentes de 8 bits".into()));
+        return Err(Error::Unsupported("samples other than 8 bits".into()));
     };
-    let (espaco, bits) = match cor {
+    let (colorspace, bits) = match color {
         ColorType::Gray(1) => ("DeviceGray", 1),
         ColorType::Gray(8) => ("DeviceGray", 8),
         ColorType::RGB(8) => ("DeviceRGB", 8),
-        outro => return Err(Error::Unsupported(format!("modo de cor {outro:?}"))),
+        other => return Err(Error::Unsupported(format!("color mode {other:?}"))),
     };
-    Ok(Imagem {
+    Ok(Image {
         w,
         h,
         dpi,
-        espaco,
+        colorspace,
         bits,
-        filtro: "FlateDecode",
-        dados: flate(&bytes)?,
+        filter: "FlateDecode",
+        data: flate(&bytes)?,
     })
 }
 
-/// Opções do PDF gerado.
+/// PDF output options.
 #[derive(Debug, Clone)]
-pub struct Opcoes {
-    /// Resolução assumida quando o TIFF não informa.
-    pub dpi_padrao: f64,
-    /// `Some(2)` ou `Some(3)`: PDF/A-2b ou PDF/A-3b (sobre PDF 1.7). `None`: PDF 1.7 comum.
+pub struct Options {
+    /// Resolution assumed when the TIFF does not provide one.
+    pub default_dpi: f64,
+    /// `Some(2)` or `Some(3)`: PDF/A-2b or PDF/A-3b (on top of PDF 1.7). `None`: plain PDF 1.7.
     pub pdfa: Option<u8>,
 }
 
-impl Default for Opcoes {
+impl Default for Options {
     fn default() -> Self {
-        Opcoes {
-            dpi_padrao: 300.0,
+        Options {
+            default_dpi: 300.0,
             pdfa: Some(3),
         }
     }
 }
 
-const PERFIL_SRGB: &[u8] = include_bytes!("../assets/sRGB-lcms.icc");
-const FERRAMENTA: &str = concat!("tiff-kit ", env!("CARGO_PKG_VERSION"));
+const SRGB_PROFILE: &[u8] = include_bytes!("../assets/sRGB-lcms.icc");
+const TOOL: &str = concat!("tiff-kit ", env!("CARGO_PKG_VERSION"));
 
-/// Data/hora UTC atual: (AAAA, MM, DD, hh, mm, ss).
-fn agora_utc() -> (i64, u32, u32, u32, u32, u32) {
+/// Current UTC date/time: (YYYY, MM, DD, hh, mm, ss).
+fn now_utc() -> (i64, u32, u32, u32, u32, u32) {
     let s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let (dias, resto) = (s.div_euclid(86400), s.rem_euclid(86400));
-    // Algoritmo de Howard Hinnant (dias desde 1970-01-01 -> data civil).
+    // Howard Hinnant algorithm (days since 1970-01-01 -> civil date).
     let z = dias + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -212,14 +212,14 @@ fn agora_utc() -> (i64, u32, u32, u32, u32, u32) {
     )
 }
 
-fn xml_escapa(s: &str) -> String {
+fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
-/// String de texto do PDF em UTF-16BE (hexadecimal), segura para qualquer caractere.
-fn texto_pdf(s: &str) -> String {
+/// PDF text string in UTF-16BE (hex), safe for any character.
+fn pdf_text(s: &str) -> String {
     let mut h = String::from("<FEFF");
     for u in s.encode_utf16() {
         h.push_str(&format!("{u:04X}"));
@@ -228,7 +228,7 @@ fn texto_pdf(s: &str) -> String {
     h
 }
 
-fn id_arquivo(path: &Path) -> String {
+fn file_id(path: &Path) -> String {
     use std::hash::{Hash, Hasher};
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -243,127 +243,127 @@ fn id_arquivo(path: &Path) -> String {
     hex
 }
 
-/// Converte o TIFF em um PDF com uma página por página do TIFF (PDF/A-3b por padrão).
+/// Converts the TIFF into a PDF with one PDF page per TIFF page (PDF/A-3b by default).
 ///
-/// O PDF é escrito em `{saida}.parcial` e só recebe o nome final se **todas** as páginas
-/// forem convertidas; em qualquer erro o arquivo parcial é apagado e nada fica com o nome final.
-pub fn convert(path: &Path, saida: &Path, opcoes: &Opcoes) -> Result<PdfSummary> {
-    if let Some(p) = opcoes.pdfa
+/// The PDF is written to `{out}.partial` and only gets its final name if **all** pages
+/// were converted; on any error the partial file is removed and nothing is left under the final name.
+pub fn convert(path: &Path, out: &Path, options: &Options) -> Result<PdfSummary> {
+    if let Some(p) = options.pdfa
         && !(2..=3).contains(&p)
     {
         return Err(Error::Unsupported(format!(
-            "PDF/A-{p} não suportado (use 2 ou 3)"
+            "PDF/A-{p} not supported (use 2 or 3)"
         )));
     }
-    let mut parcial = saida.as_os_str().to_owned();
-    parcial.push(".parcial");
-    let parcial = PathBuf::from(parcial);
-    let esperado = crate::info(path)?.len();
-    let r = converter(path, &parcial, opcoes).and_then(|n| {
-        if n != esperado {
+    let mut partial = out.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    let expected = crate::info(path)?.len();
+    let r = convert_inner(path, &partial, options).and_then(|n| {
+        if n != expected {
             return Err(Error::Unsupported(format!(
-                "convertidas {n} páginas, mas o TIFF declara {esperado}"
+                "converted {n} pages, but the TIFF declares {expected}"
             )));
         }
-        std::fs::rename(&parcial, saida)?;
+        std::fs::rename(&partial, out)?;
         Ok(n)
     });
     match r {
         Ok(pages) => Ok(PdfSummary {
             file: path.to_path_buf(),
             pages,
-            output: saida.to_path_buf(),
+            output: out.to_path_buf(),
         }),
         Err(e) => {
-            let _ = std::fs::remove_file(&parcial);
+            let _ = std::fs::remove_file(&partial);
             Err(e)
         }
     }
 }
 
-// Objetos fixos: 1 catálogo, 2 árvore de páginas, 3 Info, 4 XMP, 5 perfil ICC, 6 OutputIntent.
-const PRIMEIRO_OBJ_PAGINA: usize = 7;
+// Fixed objects: 1 catalog, 2 page tree, 3 Info, 4 XMP, 5 ICC profile, 6 OutputIntent.
+const FIRST_PAGE_OBJ: usize = 7;
 
-fn converter(path: &Path, saida: &Path, opcoes: &Opcoes) -> Result<usize> {
-    if let Some(pai) = saida.parent() {
-        std::fs::create_dir_all(pai)?;
+fn convert_inner(path: &Path, out: &Path, options: &Options) -> Result<usize> {
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)?;
     }
     let mut d = Decoder::new(BufReader::new(File::open(path)?))?;
-    let mut bruto = File::open(path)?;
-    let mut e = Escritor {
-        w: BufWriter::new(File::create(saida)?),
+    let mut raw_file = File::open(path)?;
+    let mut e = Writer {
+        w: BufWriter::new(File::create(out)?),
         pos: 0,
-        offsets: vec![0; PRIMEIRO_OBJ_PAGINA - 1],
+        offsets: vec![0; FIRST_PAGE_OBJ - 1],
     };
     e.raw(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n")?;
 
-    let mut paginas: Vec<usize> = Vec::new();
-    let mut proximo = PRIMEIRO_OBJ_PAGINA;
+    let mut page_ids: Vec<usize> = Vec::new();
+    let mut next_id = FIRST_PAGE_OBJ;
     loop {
-        let img = pagina(&mut d, &mut bruto, opcoes.dpi_padrao)?;
-        let (id_img, id_cont, id_pag) = (proximo, proximo + 1, proximo + 2);
-        proximo += 3;
+        let img = read_page(&mut d, &mut raw_file, options.default_dpi)?;
+        let (id_img, id_cont, id_pag) = (next_id, next_id + 1, next_id + 2);
+        next_id += 3;
         let (pw, ph) = (img.w as f64 * 72.0 / img.dpi, img.h as f64 * 72.0 / img.dpi);
         let dict = format!(
             "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /{} /BitsPerComponent {} /Filter /{}",
-            img.w, img.h, img.espaco, img.bits, img.filtro
+            img.w, img.h, img.colorspace, img.bits, img.filter
         );
-        e.stream(id_img, &dict, &img.dados)?;
+        e.stream(id_img, &dict, &img.data)?;
         e.stream(
             id_cont,
             "",
             format!("q {pw:.3} 0 0 {ph:.3} 0 0 cm /Im0 Do Q").as_bytes(),
         )?;
-        e.objeto(
+        e.object(
             id_pag,
             format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.3} {ph:.3}] /Contents {id_cont} 0 R /Resources << /XObject << /Im0 {id_img} 0 R >> >> >>"
             )
             .as_bytes(),
         )?;
-        paginas.push(id_pag);
+        page_ids.push(id_pag);
         if !d.more_images() {
             break;
         }
         d.next_image()?;
     }
 
-    let titulo = path
+    let title = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let (a, m, dia, hh, mm, ss) = agora_utc();
+    let (a, m, dia, hh, mm, ss) = now_utc();
     let data_pdf = format!("D:{a:04}{m:02}{dia:02}{hh:02}{mm:02}{ss:02}Z");
     let data_xmp = format!("{a:04}-{m:02}-{dia:02}T{hh:02}:{mm:02}:{ss:02}Z");
 
-    let kids: Vec<String> = paginas.iter().map(|p| format!("{p} 0 R")).collect();
-    let mut catalogo = String::from("<< /Type /Catalog /Pages 2 0 R /Metadata 4 0 R");
-    if opcoes.pdfa.is_some() {
-        catalogo.push_str(" /OutputIntents [6 0 R]");
+    let kids: Vec<String> = page_ids.iter().map(|p| format!("{p} 0 R")).collect();
+    let mut catalog = String::from("<< /Type /Catalog /Pages 2 0 R /Metadata 4 0 R");
+    if options.pdfa.is_some() {
+        catalog.push_str(" /OutputIntents [6 0 R]");
     }
-    catalogo.push_str(" >>");
-    e.objeto(1, catalogo.as_bytes())?;
-    e.objeto(
+    catalog.push_str(" >>");
+    e.object(1, catalog.as_bytes())?;
+    e.object(
         2,
         format!(
             "<< /Type /Pages /Kids [{}] /Count {} >>",
             kids.join(" "),
-            paginas.len()
+            page_ids.len()
         )
         .as_bytes(),
     )?;
-    e.objeto(
+    e.object(
         3,
         format!(
             "<< /Title {} /Producer {} /Creator {} /CreationDate ({data_pdf}) /ModDate ({data_pdf}) >>",
-            texto_pdf(&titulo),
-            texto_pdf(FERRAMENTA),
-            texto_pdf(FERRAMENTA)
+            pdf_text(&title),
+            pdf_text(TOOL),
+            pdf_text(TOOL)
         )
         .as_bytes(),
     )?;
 
-    let pdfaid = match opcoes.pdfa {
+    let pdfaid = match options.pdfa {
         Some(p) => format!(
             "<rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\"><pdfaid:part>{p}</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance></rdf:Description>\n"
         ),
@@ -377,28 +377,28 @@ fn converter(path: &Path, saida: &Path, opcoes: &Opcoes) -> Result<usize> {
 <rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"><xmp:CreatorTool>{f}</xmp:CreatorTool><xmp:CreateDate>{dx}</xmp:CreateDate><xmp:ModifyDate>{dx}</xmp:ModifyDate></rdf:Description>\n\
 <rdf:Description rdf:about=\"\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\"><pdf:Producer>{f}</pdf:Producer></rdf:Description>\n\
 </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>",
-        t = xml_escapa(&titulo),
-        f = FERRAMENTA,
+        t = xml_escape(&title),
+        f = TOOL,
         dx = data_xmp
     );
     e.stream(4, "/Type /Metadata /Subtype /XML", xmp.as_bytes())?;
-    e.stream(5, "/N 3 /Alternate /DeviceRGB", PERFIL_SRGB)?;
-    e.objeto(
+    e.stream(5, "/N 3 /Alternate /DeviceRGB", SRGB_PROFILE)?;
+    e.object(
         6,
         b"<< /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB IEC61966-2.1) /Info (sRGB IEC61966-2.1) /RegistryName (http://www.color.org) /DestOutputProfile 5 0 R >>",
     )?;
 
     let xref = e.pos;
     let n = e.offsets.len() + 1;
-    let mut tabela = format!("xref\n0 {n}\n0000000000 65535 f \n");
+    let mut table = format!("xref\n0 {n}\n0000000000 65535 f \n");
     for off in &e.offsets {
-        tabela.push_str(&format!("{off:010} 00000 n \n"));
+        table.push_str(&format!("{off:010} 00000 n \n"));
     }
-    let id = id_arquivo(path);
-    tabela.push_str(&format!(
+    let id = file_id(path);
+    table.push_str(&format!(
         "trailer\n<< /Size {n} /Root 1 0 R /Info 3 0 R /ID [<{id}> <{id}>] >>\nstartxref\n{xref}\n%%EOF\n"
     ));
-    e.raw(tabela.as_bytes())?;
+    e.raw(table.as_bytes())?;
     e.w.flush()?;
-    Ok(paginas.len())
+    Ok(page_ids.len())
 }

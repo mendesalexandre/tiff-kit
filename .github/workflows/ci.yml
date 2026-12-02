@@ -29,7 +29,7 @@ jobs:
           im.convert("L").save("amostras/gray.tif", compression="tiff_adobe_deflate")
           im.convert("1").save("amostras/bw.tif", compression="group4")
           PY
-          ./target/release/tiffkit pdf amostras/*.tif -s saida
+          ./target/release/tiffkit pdf amostras/*.tif -o saida
       - name: Valida com veraPDF (PDF/A-3b)
         run: |
           docker run --rm -v "$PWD/saida:/data" ghcr.io/verapdf/cli:latest --flavour 3b /data/rgb.pdf /data/gray.pdf /data/bw.pdf | tee relatorio.xml
