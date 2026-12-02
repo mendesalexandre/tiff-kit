@@ -141,3 +141,76 @@ fn jpeg_antigo_sem_soi_da_erro_claro() {
     let e = convert(&tif, &dir.path().join("o"), None, Compression::Fast).unwrap_err();
     assert!(e.to_string().contains("SOI"), "{e}");
 }
+
+/// Confere que cada entrada da tabela xref aponta para "N 0 obj".
+fn confere_xref(pdf: &[u8]) {
+    let chave = b"startxref\n";
+    let pos = pdf.windows(chave.len()).rposition(|w| w == chave).unwrap() + chave.len();
+    let resto = std::str::from_utf8(&pdf[pos..]).unwrap();
+    let ini: usize = resto.lines().next().unwrap().parse().unwrap();
+    let tabela = std::str::from_utf8(&pdf[ini..pos]).unwrap();
+    let mut linhas = tabela.lines();
+    assert_eq!(linhas.next().unwrap(), "xref");
+    let n: usize = linhas
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    linhas.next(); // objeto 0
+    for id in 1..n {
+        let off: usize = linhas.next().unwrap()[..10].parse().unwrap();
+        assert!(
+            pdf[off..].starts_with(format!("{id} 0 obj").as_bytes()),
+            "xref do objeto {id}"
+        );
+    }
+}
+
+#[test]
+fn pdf_multipagina_gray() {
+    let dir = tempfile::tempdir().unwrap();
+    let tif = dir.path().join("a.tif");
+    {
+        let mut enc = TiffEncoder::new(BufWriter::new(File::create(&tif).unwrap())).unwrap();
+        for _ in 0..3 {
+            enc.write_image::<colortype::Gray8>(64, 48, &gradiente(64, 48))
+                .unwrap();
+        }
+    }
+    let saida = dir.path().join("a.pdf");
+    let r = tiff_kit::pdf::convert(&tif, &saida, 300.0).unwrap();
+    assert_eq!(r.pages, 3);
+    let pdf = std::fs::read(&saida).unwrap();
+    assert!(pdf.starts_with(b"%PDF-1.5"));
+    assert!(String::from_utf8_lossy(&pdf).contains("/Count 3"));
+    confere_xref(&pdf);
+}
+
+#[test]
+fn pdf_jpeg_antigo_nao_recodifica() {
+    let (w, h) = (32u16, 32u16);
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 90)
+        .encode(
+            &gradiente(w as u32, h as u32),
+            w,
+            h,
+            jpeg_encoder::ColorType::Luma,
+        )
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let tif = dir.path().join("o.tif");
+    std::fs::write(&tif, tiff_jpeg_antigo(w, h, &jpeg)).unwrap();
+    let saida = dir.path().join("o.pdf");
+    tiff_kit::pdf::convert(&tif, &saida, 200.0).unwrap();
+    let pdf = std::fs::read(&saida).unwrap();
+    assert!(String::from_utf8_lossy(&pdf).contains("/Filter /DCTDecode"));
+    assert!(
+        pdf.windows(jpeg.len()).any(|j| j == jpeg.as_slice()),
+        "bytes do JPEG preservados"
+    );
+    confere_xref(&pdf);
+}

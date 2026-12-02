@@ -47,6 +47,21 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Converte cada TIFF em um PDF (uma página por página do TIFF)
+    Pdf {
+        #[arg(required = true)]
+        arquivos: Vec<PathBuf>,
+        /// Pasta de saída (criada se não existir); o PDF leva o nome do TIFF
+        #[arg(short, long)]
+        saida: PathBuf,
+        #[arg(short, long, default_value_t = 1)]
+        jobs: usize,
+        /// Resolução assumida quando o TIFF não informa (define o tamanho da página)
+        #[arg(long, default_value_t = 300.0)]
+        dpi: f64,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -75,6 +90,53 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Cmd::Pdf {
+            arquivos,
+            saida,
+            jobs,
+            dpi,
+            json,
+        } => {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(jobs.max(1))
+                .build_global()
+                .ok();
+            let resultados: Vec<_> = arquivos
+                .par_iter()
+                .map(|a| {
+                    let nome = a
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    (
+                        a,
+                        tiff_kit::pdf::convert(a, &saida.join(format!("{nome}.pdf")), dpi),
+                    )
+                })
+                .collect();
+            let mut falhas = 0;
+            for (a, r) in resultados {
+                match r {
+                    Ok(s) if json => println!("{}", serde_json::to_string(&s).unwrap()),
+                    Ok(s) => println!(
+                        "{}: {} páginas -> {}",
+                        a.display(),
+                        s.pages,
+                        s.output.display()
+                    ),
+                    Err(e) => {
+                        falhas += 1;
+                        eprintln!("{}: erro: {e}", a.display());
+                    }
+                }
+            }
+            if falhas > 0 {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
         Cmd::Png {
             arquivos,
             saida,

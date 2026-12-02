@@ -32,9 +32,20 @@ tiffkit info livro.tif --json
 tiffkit png livro.tif -s saida/              # saida/livro-0001.png, livro-0002.png...
 tiffkit png a.tif b.tif c.tif -s saida/ -j 4 # 4 arquivos em paralelo
 tiffkit png livro.tif -s saida/ --compressao fast|default|best --json
+
+tiffkit pdf livro.tif -s saida/              # saida/livro.pdf, uma página por página do TIFF
+tiffkit pdf *.tif -s saida/ -j 4 --dpi 300   # --dpi só vale se o TIFF não informar resolução
 ```
 
 Como biblioteca: `tiff_kit::info(path)` e `tiff_kit::convert(path, saida, prefixo, compressao)`.
+
+## PDF
+
+- **JPEG antigo (compressão 6):** o JPEG embutido vai para o PDF **sem recodificar** (`DCTDecode`), então não há perda adicional.
+- **1 bit, cinza 8 bits, RGB 8 bits:** dados brutos com Flate, sem perda. 1 bit continua 1 bit (PDF pequeno).
+- O tamanho da página sai da resolução do TIFF (tags 282/283/296); sem ela usa `--dpi` (padrão 300).
+- O PDF é escrito em streaming, página a página. Não gera camada de texto (OCR) nem PDF/A.
+- Diferente do `png`, o PDF mantém cor quando a página é colorida.
 
 ## Desenvolvimento
 
@@ -44,7 +55,7 @@ cargo test    # os testes geram seus próprios TIFFs; nenhum arquivo externo é 
 
 ## Roadmap
 
-- Subcomando `pdf` (TIFF → PDF).
+- `pdf` com Group 4 passando direto (`CCITTFaxDecode`), para PDFs ainda menores.
 - Pacote Composer para Laravel que chama o binário.
 - Binários para Linux aarch64.
 

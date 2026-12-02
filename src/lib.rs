@@ -5,6 +5,8 @@
 //! e JPEG "antigo" (compressão 6), em que cada página guarda um JPEG completo apontado
 //! por `JPEGInterchangeFormat`.
 
+pub mod pdf;
+
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -71,7 +73,7 @@ fn compression_name(valor: Option<u16>) -> String {
     }
 }
 
-fn compression_of<R: Read + Seek>(d: &mut Decoder<R>) -> Option<u16> {
+pub(crate) fn compression_of<R: Read + Seek>(d: &mut Decoder<R>) -> Option<u16> {
     d.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten()
 }
 
@@ -148,10 +150,10 @@ pub fn convert(
     })
 }
 
-fn pagina_jpeg_antigo<R: Read + Seek>(
+pub(crate) fn jpeg_antigo_bytes<R: Read + Seek>(
     d: &mut Decoder<R>,
     bruto: &mut File,
-) -> Result<(u32, u32, Vec<u8>)> {
+) -> Result<Vec<u8>> {
     let off = d
         .find_tag_unsigned::<u64>(Tag::Unknown(TAG_JPEG_IF_OFFSET))?
         .ok_or_else(|| Error::Unsupported("JPEG antigo sem JPEGInterchangeFormat".into()))?;
@@ -167,7 +169,14 @@ fn pagina_jpeg_antigo<R: Read + Seek>(
             "JPEG antigo sem cabeçalho JPEG completo (SOI)".into(),
         ));
     }
-    decodificar_jpeg_cinza(&dados)
+    Ok(dados)
+}
+
+fn pagina_jpeg_antigo<R: Read + Seek>(
+    d: &mut Decoder<R>,
+    bruto: &mut File,
+) -> Result<(u32, u32, Vec<u8>)> {
+    decodificar_jpeg_cinza(&jpeg_antigo_bytes(d, bruto)?)
 }
 
 fn decodificar_jpeg_cinza(dados: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
