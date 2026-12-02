@@ -45,7 +45,8 @@ Library: `tiff_kit::info(path)`, `tiff_kit::convert(path, out_dir, prefix, compr
 ## PDF
 
 - **Old-style JPEG (compression 6):** the embedded JPEG goes into the PDF **without re-encoding** (`DCTDecode`), so there is no extra loss. Color is kept.
-- **1-bit, 8-bit gray, 8-bit RGB:** raw samples with Flate, lossless. 1-bit stays 1-bit (small PDFs).
+- **Group 4 (1-bit):** single-strip pages go into the PDF **as-is** (`CCITTFaxDecode`, no decoding, smaller file; ~25% smaller on a real sample, pixel-identical). Multi-strip or unusual pages fall back to Flate.
+- **1-bit (other compressions), 8-bit gray, 8-bit RGB:** raw samples with Flate, lossless. 1-bit stays 1-bit (small PDFs).
 - Page size comes from the TIFF resolution (tags 282/283/296); without it `--dpi` is used (default 300).
 - The PDF is streamed page by page into `file.pdf.partial` and only receives its final name if **all** pages were converted and the count matches the TIFF. On error nothing is left under the final name.
 - `info` only reads headers; the "no page lost" guarantee comes from the conversion itself (error and non-zero exit code).
@@ -64,7 +65,7 @@ cargo test    # tests generate their own TIFFs; no external file is needed
 ## Roadmap
 
 - PDF/A-1b and 2u/3u (searchable text via OCR).
-- `pdf` with Group 4 passed straight through (`CCITTFaxDecode`) for even smaller PDFs.
+- Group 4 passthrough for multi-strip pages (one image per strip).
 - Composer (Laravel) package that calls the binary.
 - Linux aarch64 binaries.
 

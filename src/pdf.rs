@@ -29,7 +29,8 @@ struct Image {
     dpi: f64,
     colorspace: &'static str, // DeviceGray | DeviceRGB
     bits: u8,
-    filter: &'static str, // FlateDecode | DCTDecode
+    filter: &'static str, // FlateDecode | DCTDecode | CCITTFaxDecode
+    parms: String,        // "/DecodeParms << ... >>" or empty
     data: Vec<u8>,
 }
 
@@ -118,6 +119,49 @@ fn resolution<R: std::io::Read + Seek>(d: &mut Decoder<R>, fallback: f64) -> f64
     }
 }
 
+/// Group 4 data goes into the PDF as-is (`CCITTFaxDecode`) when that is provably equivalent:
+/// a single strip, WhiteIsZero, default bit order and no uncompressed mode.
+/// Returns `None` (caller falls back to Flate) for anything else.
+fn group4_passthrough<R: std::io::Read + Seek>(
+    d: &mut Decoder<R>,
+    raw_file: &mut File,
+    dpi: f64,
+) -> Result<Option<Image>> {
+    use std::io::{Read as _, SeekFrom};
+    let tag =
+        |d: &mut Decoder<R>, t: u16| d.find_tag_unsigned::<u16>(Tag::Unknown(t)).ok().flatten();
+    let (w, h) = d.dimensions()?;
+    let photometric = d.find_tag_unsigned::<u16>(Tag::PhotometricInterpretation)?;
+    let strips = d
+        .find_tag_unsigned_vec::<u64>(Tag::StripOffsets)?
+        .unwrap_or_default();
+    let counts = d
+        .find_tag_unsigned_vec::<u64>(Tag::StripByteCounts)?
+        .unwrap_or_default();
+    let simple = photometric == Some(0)
+        && strips.len() == 1
+        && counts.len() == 1
+        && matches!(tag(d, 266), None | Some(1))
+        && matches!(tag(d, 293), None | Some(0))
+        && matches!(d.colortype()?, ColorType::Gray(1));
+    if !simple {
+        return Ok(None);
+    }
+    let mut data = vec![0u8; counts[0] as usize];
+    raw_file.seek(SeekFrom::Start(strips[0]))?;
+    raw_file.read_exact(&mut data)?;
+    Ok(Some(Image {
+        w,
+        h,
+        dpi,
+        colorspace: "DeviceGray",
+        bits: 1,
+        filter: "CCITTFaxDecode",
+        parms: format!("/DecodeParms << /K -1 /Columns {w} /Rows {h} >>"),
+        data,
+    }))
+}
+
 fn read_page<R: std::io::Read + Seek>(
     d: &mut Decoder<R>,
     raw_file: &mut File,
@@ -139,8 +183,14 @@ fn read_page<R: std::io::Read + Seek>(
             colorspace,
             bits: 8,
             filter: "DCTDecode",
+            parms: String::new(),
             data: jpeg,
         });
+    }
+    if compression_of(d) == Some(4)
+        && let Some(img) = group4_passthrough(d, raw_file, dpi)?
+    {
+        return Ok(img);
     }
     let (w, h) = d.dimensions()?;
     let color = d.colortype()?;
@@ -160,6 +210,7 @@ fn read_page<R: std::io::Read + Seek>(
         colorspace,
         bits,
         filter: "FlateDecode",
+        parms: String::new(),
         data: flate(&bytes)?,
     })
 }
@@ -305,8 +356,8 @@ fn convert_inner(path: &Path, out: &Path, options: &Options) -> Result<usize> {
         next_id += 3;
         let (pw, ph) = (img.w as f64 * 72.0 / img.dpi, img.h as f64 * 72.0 / img.dpi);
         let dict = format!(
-            "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /{} /BitsPerComponent {} /Filter /{}",
-            img.w, img.h, img.colorspace, img.bits, img.filter
+            "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /{} /BitsPerComponent {} /Filter /{} {}",
+            img.w, img.h, img.colorspace, img.bits, img.filter, img.parms
         );
         e.stream(id_img, &dict, &img.data)?;
         e.stream(
