@@ -35,6 +35,7 @@ tiffkit png livro.tif -s saida/ --compressao fast|default|best --json
 
 tiffkit pdf livro.tif -s saida/              # saida/livro.pdf, uma página por página do TIFF
 tiffkit pdf *.tif -s saida/ -j 4 --dpi 300   # --dpi só vale se o TIFF não informar resolução
+tiffkit pdf livro.tif -s saida/ --pdfa 2     # PDF/A-2b (o padrão é PDF/A-3b); --sem-pdfa gera PDF 1.7 comum
 ```
 
 Como biblioteca: `tiff_kit::info(path)` e `tiff_kit::convert(path, saida, prefixo, compressao)`.
@@ -46,7 +47,9 @@ Como biblioteca: `tiff_kit::info(path)` e `tiff_kit::convert(path, saida, prefix
 - O tamanho da página sai da resolução do TIFF (tags 282/283/296); sem ela usa `--dpi` (padrão 300).
 - O PDF é escrito em streaming, página a página, em `arquivo.pdf.parcial`, e só recebe o nome final se **todas** as páginas forem convertidas e a contagem bater com a do TIFF. Em erro, nada fica com o nome final.
 - `info` só lê os cabeçalhos; a garantia de "nenhuma página perdida" vem da própria conversão (erro e código de saída ≠ 0).
-- Não gera camada de texto (OCR) nem PDF/A.
+- **PDF/A:** por padrão o PDF sai em **PDF/A-3b** sobre PDF 1.7 (`--pdfa 2` para PDF/A-2b), com metadados XMP, `OutputIntent` sRGB e `/ID`. Validado com o [veraPDF](https://verapdf.org) (0 regras falhas) no CI e nos testes manuais com JPEG antigo, cinza, RGB e 1 bit. Com `--sem-pdfa` o arquivo **não** é PDF/A.
+- Não gera camada de texto (OCR).
+- Duas entradas com o mesmo nome base (`a.tif` e `a.TIF`) são recusadas, para uma não sobrescrever a outra.
 - Diferente do `png`, o PDF mantém cor quando a página é colorida.
 
 ## Desenvolvimento
@@ -57,6 +60,7 @@ cargo test    # os testes geram seus próprios TIFFs; nenhum arquivo externo é 
 
 ## Roadmap
 
+- PDF/A-1b e PDF/A-2u/3u (texto pesquisável com OCR).
 - `pdf` com Group 4 passando direto (`CCITTFaxDecode`), para PDFs ainda menores.
 - Pacote Composer para Laravel que chama o binário.
 - Binários para Linux aarch64.

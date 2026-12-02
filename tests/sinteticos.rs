@@ -181,10 +181,10 @@ fn pdf_multipagina_gray() {
         }
     }
     let saida = dir.path().join("a.pdf");
-    let r = tiff_kit::pdf::convert(&tif, &saida, 300.0).unwrap();
+    let r = tiff_kit::pdf::convert(&tif, &saida, &Default::default()).unwrap();
     assert_eq!(r.pages, 3);
     let pdf = std::fs::read(&saida).unwrap();
-    assert!(pdf.starts_with(b"%PDF-1.5"));
+    assert!(pdf.starts_with(b"%PDF-1.7"));
     assert!(String::from_utf8_lossy(&pdf).contains("/Count 3"));
     confere_xref(&pdf);
 }
@@ -205,7 +205,7 @@ fn pdf_jpeg_antigo_nao_recodifica() {
     let tif = dir.path().join("o.tif");
     std::fs::write(&tif, tiff_jpeg_antigo(w, h, &jpeg)).unwrap();
     let saida = dir.path().join("o.pdf");
-    tiff_kit::pdf::convert(&tif, &saida, 200.0).unwrap();
+    tiff_kit::pdf::convert(&tif, &saida, &Default::default()).unwrap();
     let pdf = std::fs::read(&saida).unwrap();
     assert!(String::from_utf8_lossy(&pdf).contains("/Filter /DCTDecode"));
     assert!(
@@ -221,7 +221,7 @@ fn pdf_com_falha_nao_deixa_arquivo() {
     let tif = dir.path().join("x.tif");
     std::fs::write(&tif, tiff_jpeg_antigo(8, 8, &[1, 2, 3, 4, 5, 6])).unwrap();
     let saida = dir.path().join("x.pdf");
-    assert!(tiff_kit::pdf::convert(&tif, &saida, 300.0).is_err());
+    assert!(tiff_kit::pdf::convert(&tif, &saida, &Default::default()).is_err());
     assert!(!saida.exists(), "PDF final não pode existir");
     assert!(
         !dir.path().join("x.pdf.parcial").exists(),

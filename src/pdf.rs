@@ -164,16 +164,102 @@ fn pagina<R: std::io::Read + Seek>(
     })
 }
 
-/// Converte o TIFF em um PDF com uma página por página do TIFF.
+/// Opções do PDF gerado.
+#[derive(Debug, Clone)]
+pub struct Opcoes {
+    /// Resolução assumida quando o TIFF não informa.
+    pub dpi_padrao: f64,
+    /// `Some(2)` ou `Some(3)`: PDF/A-2b ou PDF/A-3b (sobre PDF 1.7). `None`: PDF 1.7 comum.
+    pub pdfa: Option<u8>,
+}
+
+impl Default for Opcoes {
+    fn default() -> Self {
+        Opcoes {
+            dpi_padrao: 300.0,
+            pdfa: Some(3),
+        }
+    }
+}
+
+const PERFIL_SRGB: &[u8] = include_bytes!("../assets/sRGB-lcms.icc");
+const FERRAMENTA: &str = concat!("tiff-kit ", env!("CARGO_PKG_VERSION"));
+
+/// Data/hora UTC atual: (AAAA, MM, DD, hh, mm, ss).
+fn agora_utc() -> (i64, u32, u32, u32, u32, u32) {
+    let s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (dias, resto) = (s.div_euclid(86400), s.rem_euclid(86400));
+    // Algoritmo de Howard Hinnant (dias desde 1970-01-01 -> data civil).
+    let z = dias + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let a = yoe + era * 400 + i64::from(m <= 2);
+    (
+        a,
+        m,
+        d,
+        (resto / 3600) as u32,
+        (resto % 3600 / 60) as u32,
+        (resto % 60) as u32,
+    )
+}
+
+fn xml_escapa(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// String de texto do PDF em UTF-16BE (hexadecimal), segura para qualquer caractere.
+fn texto_pdf(s: &str) -> String {
+    let mut h = String::from("<FEFF");
+    for u in s.encode_utf16() {
+        h.push_str(&format!("{u:04X}"));
+    }
+    h.push('>');
+    h
+}
+
+fn id_arquivo(path: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hex = String::new();
+    for sal in 0..2u8 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (nanos, path, sal).hash(&mut h);
+        hex.push_str(&format!("{:016X}", h.finish()));
+    }
+    hex
+}
+
+/// Converte o TIFF em um PDF com uma página por página do TIFF (PDF/A-3b por padrão).
 ///
 /// O PDF é escrito em `{saida}.parcial` e só recebe o nome final se **todas** as páginas
 /// forem convertidas; em qualquer erro o arquivo parcial é apagado e nada fica com o nome final.
-pub fn convert(path: &Path, saida: &Path, dpi_padrao: f64) -> Result<PdfSummary> {
+pub fn convert(path: &Path, saida: &Path, opcoes: &Opcoes) -> Result<PdfSummary> {
+    if let Some(p) = opcoes.pdfa
+        && !(2..=3).contains(&p)
+    {
+        return Err(Error::Unsupported(format!(
+            "PDF/A-{p} não suportado (use 2 ou 3)"
+        )));
+    }
     let mut parcial = saida.as_os_str().to_owned();
     parcial.push(".parcial");
     let parcial = PathBuf::from(parcial);
     let esperado = crate::info(path)?.len();
-    let r = converter(path, &parcial, dpi_padrao).and_then(|n| {
+    let r = converter(path, &parcial, opcoes).and_then(|n| {
         if n != esperado {
             return Err(Error::Unsupported(format!(
                 "convertidas {n} páginas, mas o TIFF declara {esperado}"
@@ -195,7 +281,10 @@ pub fn convert(path: &Path, saida: &Path, dpi_padrao: f64) -> Result<PdfSummary>
     }
 }
 
-fn converter(path: &Path, saida: &Path, dpi_padrao: f64) -> Result<usize> {
+// Objetos fixos: 1 catálogo, 2 árvore de páginas, 3 Info, 4 XMP, 5 perfil ICC, 6 OutputIntent.
+const PRIMEIRO_OBJ_PAGINA: usize = 7;
+
+fn converter(path: &Path, saida: &Path, opcoes: &Opcoes) -> Result<usize> {
     if let Some(pai) = saida.parent() {
         std::fs::create_dir_all(pai)?;
     }
@@ -204,14 +293,14 @@ fn converter(path: &Path, saida: &Path, dpi_padrao: f64) -> Result<usize> {
     let mut e = Escritor {
         w: BufWriter::new(File::create(saida)?),
         pos: 0,
-        offsets: vec![0, 0],
+        offsets: vec![0; PRIMEIRO_OBJ_PAGINA - 1],
     };
-    e.raw(b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n")?;
+    e.raw(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n")?;
 
     let mut paginas: Vec<usize> = Vec::new();
-    let mut proximo = 3;
+    let mut proximo = PRIMEIRO_OBJ_PAGINA;
     loop {
-        let img = pagina(&mut d, &mut bruto, dpi_padrao)?;
+        let img = pagina(&mut d, &mut bruto, opcoes.dpi_padrao)?;
         let (id_img, id_cont, id_pag) = (proximo, proximo + 1, proximo + 2);
         proximo += 3;
         let (pw, ph) = (img.w as f64 * 72.0 / img.dpi, img.h as f64 * 72.0 / img.dpi);
@@ -239,8 +328,21 @@ fn converter(path: &Path, saida: &Path, dpi_padrao: f64) -> Result<usize> {
         d.next_image()?;
     }
 
+    let titulo = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (a, m, dia, hh, mm, ss) = agora_utc();
+    let data_pdf = format!("D:{a:04}{m:02}{dia:02}{hh:02}{mm:02}{ss:02}Z");
+    let data_xmp = format!("{a:04}-{m:02}-{dia:02}T{hh:02}:{mm:02}:{ss:02}Z");
+
     let kids: Vec<String> = paginas.iter().map(|p| format!("{p} 0 R")).collect();
-    e.objeto(1, b"<< /Type /Catalog /Pages 2 0 R >>")?;
+    let mut catalogo = String::from("<< /Type /Catalog /Pages 2 0 R /Metadata 4 0 R");
+    if opcoes.pdfa.is_some() {
+        catalogo.push_str(" /OutputIntents [6 0 R]");
+    }
+    catalogo.push_str(" >>");
+    e.objeto(1, catalogo.as_bytes())?;
     e.objeto(
         2,
         format!(
@@ -250,6 +352,41 @@ fn converter(path: &Path, saida: &Path, dpi_padrao: f64) -> Result<usize> {
         )
         .as_bytes(),
     )?;
+    e.objeto(
+        3,
+        format!(
+            "<< /Title {} /Producer {} /Creator {} /CreationDate ({data_pdf}) /ModDate ({data_pdf}) >>",
+            texto_pdf(&titulo),
+            texto_pdf(FERRAMENTA),
+            texto_pdf(FERRAMENTA)
+        )
+        .as_bytes(),
+    )?;
+
+    let pdfaid = match opcoes.pdfa {
+        Some(p) => format!(
+            "<rdf:Description rdf:about=\"\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\"><pdfaid:part>{p}</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance></rdf:Description>\n"
+        ),
+        None => String::new(),
+    };
+    let xmp = format!(
+        "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+{pdfaid}\
+<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{t}</rdf:li></rdf:Alt></dc:title></rdf:Description>\n\
+<rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"><xmp:CreatorTool>{f}</xmp:CreatorTool><xmp:CreateDate>{dx}</xmp:CreateDate><xmp:ModifyDate>{dx}</xmp:ModifyDate></rdf:Description>\n\
+<rdf:Description rdf:about=\"\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\"><pdf:Producer>{f}</pdf:Producer></rdf:Description>\n\
+</rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>",
+        t = xml_escapa(&titulo),
+        f = FERRAMENTA,
+        dx = data_xmp
+    );
+    e.stream(4, "/Type /Metadata /Subtype /XML", xmp.as_bytes())?;
+    e.stream(5, "/N 3 /Alternate /DeviceRGB", PERFIL_SRGB)?;
+    e.objeto(
+        6,
+        b"<< /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB IEC61966-2.1) /Info (sRGB IEC61966-2.1) /RegistryName (http://www.color.org) /DestOutputProfile 5 0 R >>",
+    )?;
 
     let xref = e.pos;
     let n = e.offsets.len() + 1;
@@ -257,8 +394,9 @@ fn converter(path: &Path, saida: &Path, dpi_padrao: f64) -> Result<usize> {
     for off in &e.offsets {
         tabela.push_str(&format!("{off:010} 00000 n \n"));
     }
+    let id = id_arquivo(path);
     tabela.push_str(&format!(
-        "trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+        "trailer\n<< /Size {n} /Root 1 0 R /Info 3 0 R /ID [<{id}> <{id}>] >>\nstartxref\n{xref}\n%%EOF\n"
     ));
     e.raw(tabela.as_bytes())?;
     e.w.flush()?;
