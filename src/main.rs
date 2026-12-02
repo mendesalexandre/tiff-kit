@@ -1,0 +1,116 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use rayon::prelude::*;
+use tiff_kit::Compression;
+
+#[derive(Parser)]
+#[command(
+    name = "tiffkit",
+    version,
+    about = "Converte TIFF multipágina em PNG usando pouca memória"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Clone, ValueEnum)]
+enum Nivel {
+    Fast,
+    Default,
+    Best,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Mostra páginas, dimensões, compressão e modo de cor (sem decodificar)
+    Info {
+        arquivo: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Converte cada página em PNG cinza de 8 bits
+    Png {
+        #[arg(required = true)]
+        arquivos: Vec<PathBuf>,
+        /// Pasta de saída (criada se não existir)
+        #[arg(short, long)]
+        saida: PathBuf,
+        /// Quantos arquivos em paralelo
+        #[arg(short, long, default_value_t = 1)]
+        jobs: usize,
+        #[arg(long, value_enum, default_value = "fast")]
+        compressao: Nivel,
+        /// Imprime o resultado em JSON (uma linha por arquivo)
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Info { arquivo, json } => match tiff_kit::info(&arquivo) {
+            Ok(p) if json => {
+                println!("{}", serde_json::to_string(&p).unwrap());
+                ExitCode::SUCCESS
+            }
+            Ok(p) => {
+                for x in &p {
+                    println!(
+                        "{:>4}  {}x{}  {}  {}",
+                        x.index + 1,
+                        x.width,
+                        x.height,
+                        x.compression,
+                        x.color
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("erro: {e}");
+                ExitCode::from(2)
+            }
+        },
+        Cmd::Png {
+            arquivos,
+            saida,
+            jobs,
+            compressao,
+            json,
+        } => {
+            let nivel = match compressao {
+                Nivel::Fast => Compression::Fast,
+                Nivel::Default => Compression::Default,
+                Nivel::Best => Compression::Best,
+            };
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(jobs.max(1))
+                .build_global()
+                .ok();
+            let resultados: Vec<_> = arquivos
+                .par_iter()
+                .map(|a| (a, tiff_kit::convert(a, &saida, None, nivel)))
+                .collect();
+            let mut falhas = 0;
+            for (a, r) in resultados {
+                match r {
+                    Ok(s) if json => println!("{}", serde_json::to_string(&s).unwrap()),
+                    Ok(s) => println!("{}: {} páginas", a.display(), s.pages),
+                    Err(e) => {
+                        falhas += 1;
+                        eprintln!("{}: erro: {e}", a.display());
+                    }
+                }
+            }
+            if falhas > 0 {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+    }
+}

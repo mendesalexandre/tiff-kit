@@ -1,0 +1,21 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - run: |
+          mkdir dist
+          cp target/release/tiffkit dist/
+          tar -C dist -czf tiffkit-${GITHUB_REF_NAME}-linux-x86_64.tar.gz tiffkit
+          sha256sum tiffkit-${GITHUB_REF_NAME}-linux-x86_64.tar.gz > tiffkit-${GITHUB_REF_NAME}-linux-x86_64.tar.gz.sha256
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" tiffkit-* --title "$GITHUB_REF_NAME" --generate-notes
